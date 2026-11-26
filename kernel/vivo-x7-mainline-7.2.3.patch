@@ -1,18 +1,18 @@
 --- a/arch/arm64/boot/dts/qcom/msm8976.dtsi
 +++ b/arch/arm64/boot/dts/qcom/msm8976.dtsi
-@@ -405,12 +405,12 @@
+@@ -410,12 +410,12 @@
  		};
  
- 		mpss_mem: mpss@86c00000 {
--			reg = <0x0 0x86c00000 0x0 0x5600000>;
-+			reg = <0x0 0x86c00000 0x0 0x3600000>;
+ 		lpass_mem: lpass@8c200000 {
+-			reg = <0x0 0x8c200000 0x0 0x1000000>;
++			reg = <0x0 0x8c200000 0x0 0x1b00000>;
  			no-map;
  		};
  
--		lpass_mem: lpass@8c200000 {
--			reg = <0x0 0x8c200000 0x0 0x1000000>;
-+		lpass_mem: lpass@8a200000 {
-+			reg = <0x0 0x8a200000 0x0 0x1400000>;
+-		wcnss_fw_mem: wcnss@8d200000 {
+-			reg = <0x0 0x8d200000 0x0 0x800000>;
++		wcnss_fw_mem: wcnss@8dd00000 {
++			reg = <0x0 0x8dd00000 0x0 0x800000>;
  			no-map;
  		};
  
@@ -67,13 +67,36 @@
  dtb-$(CONFIG_ARCH_QCOM)	+= msm8992-lg-h815.dtb
 --- a/drivers/gpu/drm/msm/dsi/dsi_manager.c
 +++ b/drivers/gpu/drm/msm/dsi/dsi_manager.c
-@@ -480,6 +480,9 @@
+@@ -3,7 +3,8 @@
+  * Copyright (c) 2015, The Linux Foundation. All rights reserved.
+  */
+ 
+-#include "drm/drm_bridge_connector.h"
++#include <drm/drm_bridge_connector.h>
++#include <drm/drm_panel.h>
+ 
+ #include "msm_kms.h"
+ #include "dsi.h"
+@@ -480,6 +481,22 @@
  		return ret;
  
  	connector = drm_bridge_connector_init(dev, encoder);
-+	if (!IS_ERR(connector))
-+		drm_connector_set_panel_orientation(connector,
-+				DRM_MODE_PANEL_ORIENTATION_BOTTOM_UP);
++	if (!IS_ERR(connector)) {
++		struct device_node *panel;
++		enum drm_panel_orientation orientation;
++
++		/* Panel rotation comes from the DT "rotation" property. */
++		panel = of_graph_get_remote_node(msm_dsi->pdev->dev.of_node, 1, 0);
++		if (!panel)
++			panel = of_get_child_by_name(msm_dsi->pdev->dev.of_node,
++						     "panel");
++		if (panel) {
++			if (!of_drm_get_panel_orientation(panel, &orientation))
++				drm_connector_set_panel_orientation(connector,
++								    orientation);
++			of_node_put(panel);
++		}
++	}
  	if (IS_ERR(connector)) {
  		DRM_ERROR("Unable to create bridge connector\n");
  		return PTR_ERR(connector);
@@ -153,9 +176,281 @@
  obj-$(CONFIG_DRM_PANEL_XIAOMI_KENZO_NT35596_TIANMA) += panel-xiaomi-kenzo-nt35596-tianma.o
  obj-$(CONFIG_DRM_PANEL_XIAOMI_KENZO_R63315_SHARP) += panel-xiaomi-kenzo-r63315-sharp.o
 +obj-$(CONFIG_DRM_PANEL_VIVO_D8064T) += panel-vivo-d8064t.o
---- a/arch/arm64/boot/dts/qcom/msm8976-vivo-pd1602.dts
+--- a/drivers/remoteproc/qcom_q6v5_pas.c
++++ b/drivers/remoteproc/qcom_q6v5_pas.c
+@@ -8,6 +8,7 @@
+  */
+ 
+ #include <linux/clk.h>
++#include <linux/interconnect.h>
+ #include <linux/delay.h>
+ #include <linux/firmware.h>
+ #include <linux/interrupt.h>
+@@ -70,11 +71,13 @@
+ 
+ 	struct clk *xo;
+ 	struct clk *aggre2_clk;
++	struct clk *scm_clks[4];
+ 
+ 	struct regulator *cx_supply;
+ 	struct regulator *px_supply;
+ 
+ 	struct device *proxy_pds[3];
++	struct icc_path *pas_icc;
+ 
+ 	int proxy_pd_count;
+ 
+@@ -290,6 +293,14 @@
+ 	if (ret)
+ 		goto disable_xo_clk;
+ 
++	for (int i = 0; i < ARRAY_SIZE(pas->scm_clks); i++) {
++		if (!pas->scm_clks[i])
++			continue;
++		ret = clk_prepare_enable(pas->scm_clks[i]);
++		if (ret)
++			goto disable_scm_clks;
++	}
++
+ 	if (pas->cx_supply) {
+ 		ret = regulator_enable(pas->cx_supply);
+ 		if (ret)
+@@ -315,10 +326,38 @@
+ 		}
+ 	}
+ 
+-	ret = qcom_mdt_pas_load(pas->pas_ctx, pas->firmware, rproc->firmware,
+-				pas->mem_region, &pas->mem_reloc);
+-	if (ret)
+-		goto release_pas_metadata;
++	if (of_device_is_compatible(pas->dev->of_node, "qcom,msm8976-adsp-pil") ||
++	    of_device_is_compatible(pas->dev->of_node, "qcom,msm8953-adsp-pil")) {
++		void *meta;
++		size_t meta_len;
++
++		/* Old TZ requires init_image -> mem_setup -> load -> reset */
++		meta = qcom_mdt_read_metadata(pas->firmware, &meta_len,
++					      rproc->firmware, pas->dev);
++		if (IS_ERR(meta)) {
++			ret = PTR_ERR(meta);
++			goto release_pas_metadata;
++		}
++
++		ret = qcom_scm_pas_init_image(pas->pas_id, meta, meta_len,
++					      pas->pas_ctx);
++		kfree(meta);
++		if (!ret)
++			ret = qcom_scm_pas_mem_setup(pas->pas_id, pas->mem_phys,
++						     pas->mem_size);
++		if (!ret)
++			ret = qcom_mdt_load_no_init(pas->dev, pas->firmware,
++						    rproc->firmware, pas->mem_region,
++						    pas->mem_phys, pas->mem_size,
++						    &pas->mem_reloc);
++		if (ret)
++			goto release_pas_metadata;
++	} else {
++		ret = qcom_mdt_pas_load(pas->pas_ctx, pas->firmware, rproc->firmware,
++					pas->mem_region, &pas->mem_reloc);
++		if (ret)
++			goto release_pas_metadata;
++	}
+ 
+ 	qcom_pil_info_store(pas->info_name, pas->mem_phys, pas->mem_size);
+ 
+@@ -326,7 +365,16 @@
+ 	if (ret)
+ 		goto release_pas_metadata;
+ 
+-	ret = qcom_scm_pas_prepare_and_auth_reset(pas->pas_ctx);
++	if (pas->pas_icc)
++		icc_set_bw(pas->pas_icc, INT_MAX, INT_MAX);
++
++	if (of_device_is_compatible(pas->dev->of_node, "qcom,msm8976-adsp-pil") ||
++	    of_device_is_compatible(pas->dev->of_node, "qcom,msm8953-adsp-pil")) {
++		/* mem_setup was already done before loading the segments */
++		ret = qcom_scm_pas_auth_and_reset(pas->pas_id);
++	} else {
++		ret = qcom_scm_pas_prepare_and_auth_reset(pas->pas_ctx);
++	}
+ 	if (ret) {
+ 		dev_err(pas->dev,
+ 			"failed to authenticate image and release reset\n");
+@@ -367,6 +415,9 @@
+ 		regulator_disable(pas->cx_supply);
+ disable_aggre2_clk:
+ 	clk_disable_unprepare(pas->aggre2_clk);
++disable_scm_clks:
++	for (int i = ARRAY_SIZE(pas->scm_clks) - 1; i >= 0; i--)
++		clk_disable_unprepare(pas->scm_clks[i]);
+ disable_xo_clk:
+ 	clk_disable_unprepare(pas->xo);
+ disable_proxy_pds:
+@@ -398,6 +449,13 @@
+ 	struct qcom_pas *pas = rproc->priv;
+ 	int handover;
+ 	int ret;
++	int i;
++
++	for (i = ARRAY_SIZE(pas->scm_clks) - 1; i >= 0; i--)
++		clk_disable_unprepare(pas->scm_clks[i]);
++
++	if (pas->pas_icc)
++		icc_set_bw(pas->pas_icc, 0, 0);
+ 
+ 	ret = qcom_q6v5_request_stop(&pas->q6v5, pas->sysmon);
+ 	if (ret == -ETIMEDOUT)
+@@ -540,6 +598,27 @@
+ 		return dev_err_probe(pas->dev, PTR_ERR(pas->aggre2_clk),
+ 				     "failed to get aggre2 clock");
+ 
++	if (of_device_is_compatible(pas->dev->of_node, "qcom,msm8976-adsp-pil")) {
++		static const char * const scm_names[] = {
++			"scm_core_clk", "scm_iface_clk",
++			"scm_bus_clk", "scm_core_clk_src",
++		};
++		int i;
++
++		for (i = 0; i < ARRAY_SIZE(scm_names); i++) {
++			pas->scm_clks[i] = devm_clk_get_optional(pas->dev,
++								 scm_names[i]);
++			if (IS_ERR(pas->scm_clks[i]))
++				return dev_err_probe(pas->dev,
++						     PTR_ERR(pas->scm_clks[i]),
++						     "failed to get %s",
++						     scm_names[i]);
++		}
++
++		if (pas->scm_clks[3])
++			clk_set_rate(pas->scm_clks[3], 80000000);
++	}
++
+ 	return 0;
+ }
+ 
+@@ -792,6 +871,10 @@
+ 		pas->dtb_firmware_name = dtb_fw_name;
+ 		pas->dtb_pas_id = desc->dtb_pas_id;
+ 	}
++	pas->pas_icc = of_icc_get(&pdev->dev, "pas");
++	if (IS_ERR(pas->pas_icc))
++		pas->pas_icc = NULL;
++
+ 	platform_set_drvdata(pdev, pas);
+ 
+ 	ret = device_init_wakeup(pas->dev, true);
+@@ -1580,6 +1663,7 @@
+ 	{ .compatible = "qcom,milos-wpss-pas", .data = &sc7280_wpss_resource },
+ 	{ .compatible = "qcom,msm8226-adsp-pil", .data = &msm8996_adsp_resource },
+ 	{ .compatible = "qcom,msm8953-adsp-pil", .data = &msm8996_adsp_resource },
++	{ .compatible = "qcom,msm8976-adsp-pil", .data = &msm8996_adsp_resource },
+ 	{ .compatible = "qcom,msm8974-adsp-pil", .data = &msm8996_adsp_resource },
+ 	{ .compatible = "qcom,msm8996-adsp-pil", .data = &msm8996_adsp_resource },
+ 	{ .compatible = "qcom,msm8996-slpi-pil", .data = &msm8996_slpi_resource_init },
+--- a/sound/soc/qcom/sdm845.c
++++ b/sound/soc/qcom/sdm845.c
+@@ -192,16 +192,19 @@
+ 		 * Use ASRC for internal clocks, as PLL rate isn't multiple
+ 		 * of BCLK.
+ 		 */
+-		rt5663_sel_asrc_clk_src(
+-			codec_dai->component,
+-			RT5663_DA_STEREO_FILTER | RT5663_AD_STEREO_FILTER,
+-			RT5663_CLK_SEL_I2S1_ASRC);
+-		ret = snd_soc_dai_set_sysclk(
+-			codec_dai, RT5663_SCLK_S_MCLK, DEFAULT_MCLK_RATE,
+-			SND_SOC_CLOCK_IN);
+-		if (ret < 0)
+-			dev_err(rtd->dev,
+-				"snd_soc_dai_set_sysclk err = %d\n", ret);
++		if (of_device_is_compatible(codec_dai->dev->of_node,
++					    "realtek,rt5663")) {
++			rt5663_sel_asrc_clk_src(
++				codec_dai->component,
++				RT5663_DA_STEREO_FILTER | RT5663_AD_STEREO_FILTER,
++				RT5663_CLK_SEL_I2S1_ASRC);
++			ret = snd_soc_dai_set_sysclk(
++				codec_dai, RT5663_SCLK_S_MCLK, DEFAULT_MCLK_RATE,
++				SND_SOC_CLOCK_IN);
++			if (ret < 0)
++				dev_err(rtd->dev,
++					"snd_soc_dai_set_sysclk err = %d\n", ret);
++		}
+ 		break;
+ 	case QUATERNARY_TDM_RX_0:
+ 	case QUATERNARY_TDM_TX_0:
+@@ -212,6 +215,7 @@
+ 		break;
+ 	case QUATERNARY_MI2S_RX:
+ 	case SECONDARY_MI2S_RX:
++	case QUINARY_MI2S_RX:
+ 		break;
+ 	default:
+ 		pr_err("%s: invalid dai id 0x%x\n", __func__, cpu_dai->id);
+@@ -364,6 +368,15 @@
+ 		snd_soc_dai_set_fmt(cpu_dai, fmt);
+ 		snd_soc_dai_set_fmt(codec_dai, codec_dai_fmt);
+ 		break;
++	case QUINARY_MI2S_RX:
++		codec_dai_fmt |= SND_SOC_DAIFMT_NB_NF;
++		snd_soc_dai_set_sysclk(cpu_dai,
++			Q6AFE_LPASS_CLK_ID_QUI_MI2S_IBIT,
++			MI2S_BCLK_RATE, SNDRV_PCM_STREAM_PLAYBACK);
++		snd_soc_dai_set_fmt(cpu_dai, fmt);
++		snd_soc_dai_set_fmt(codec_dai, codec_dai_fmt);
++		break;
++
+ 	case QUATERNARY_MI2S_RX:
+ 		codec_dai_fmt |= SND_SOC_DAIFMT_NB_NF | SND_SOC_DAIFMT_I2S;
+ 		snd_soc_dai_set_sysclk(cpu_dai,
+--- a/sound/soc/codecs/ak4375.c
++++ b/sound/soc/codecs/ak4375.c
+@@ -556,8 +556,8 @@
+ 		dev_dbg(ak4375->dev, "found AK4375A\n");
+ 		break;
+ 	case DEVICEID_AK4376A:
+-		dev_err(ak4375->dev, "found unsupported AK4376/A!\n");
+-		return -EINVAL;
++		dev_dbg(ak4375->dev, "found AK4376/A\n");
++		break;
+ 	case DEVICEID_AK4377:
+ 		dev_err(ak4375->dev, "found unsupported AK4377!\n");
+ 		return -EINVAL;
+@@ -586,6 +586,7 @@
+ 
+ static const struct of_device_id ak4375_of_match[] = {
+ 	{ .compatible = "asahi-kasei,ak4375", .data = &ak4375_drvdata },
++	{ .compatible = "asahi-kasei,ak4376", .data = &ak4375_drvdata },
+ 	{ },
+ };
+ MODULE_DEVICE_TABLE(of, ak4375_of_match);
+--- a/sound/soc/qcom/qdsp6/q6asm-dai.c
++++ b/sound/soc/qcom/qdsp6/q6asm-dai.c
+@@ -343,8 +343,8 @@
+ 	case SNDRV_PCM_TRIGGER_START:
+ 	case SNDRV_PCM_TRIGGER_RESUME:
+ 	case SNDRV_PCM_TRIGGER_PAUSE_RELEASE:
+-		ret = q6asm_run_nowait(prtd->audio_client, prtd->stream_id,
+-				       0, 0, 0);
++		ret = q6asm_run(prtd->audio_client, prtd->stream_id,
++				0, 0, 0);
+ 		break;
+ 	case SNDRV_PCM_TRIGGER_STOP:
+ 		ret = q6asm_cmd_nowait(prtd->audio_client, prtd->stream_id,
+@@ -1013,8 +1013,8 @@
+ 	case SNDRV_PCM_TRIGGER_START:
+ 	case SNDRV_PCM_TRIGGER_RESUME:
+ 	case SNDRV_PCM_TRIGGER_PAUSE_RELEASE:
+-		ret = q6asm_run_nowait(prtd->audio_client, prtd->stream_id,
+-				       0, 0, 0);
++		ret = q6asm_run(prtd->audio_client, prtd->stream_id,
++				0, 0, 0);
+ 		break;
+ 	case SNDRV_PCM_TRIGGER_STOP:
+ 		ret = q6asm_cmd_nowait(prtd->audio_client, prtd->stream_id,
+--- /dev/null
 +++ b/arch/arm64/boot/dts/qcom/msm8976-vivo-pd1602.dts
-@@ -0,0 +1,765 @@
+@@ -0,0 +1,931 @@
 +// SPDX-License-Identifier: BSD-3-Clause
 +/*
 + * Copyright (c) 2026, Vivo X7 (PD1602) mainline port
@@ -168,6 +463,9 @@
 +#include <dt-bindings/gpio/gpio.h>
 +#include <dt-bindings/input/input.h>
 +#include <dt-bindings/leds/common.h>
++#include <dt-bindings/sound/qcom,q6afe.h>
++#include <dt-bindings/sound/qcom,q6asm.h>
++#include <dt-bindings/interconnect/qcom,msm8976.h>
 +#include <dt-bindings/soc/qcom,apr.h>
 +#include <dt-bindings/pinctrl/qcom,pmic-gpio.h>
 +
@@ -497,7 +795,6 @@
 +	panel@0 {
 +		compatible = "mdss,d8064t";
 +		reg = <0>;
-+
 +
 +		reset-gpios = <&tlmm 25 GPIO_ACTIVE_LOW>;
 +
@@ -870,7 +1167,7 @@
 +
 +&soc {
 +	lpass: remoteproc@c200000 {
-+		compatible = "qcom,msm8953-adsp-pil";
++		compatible = "qcom,msm8976-adsp-pil";
 +		reg = <0x04080000 0x100>;
 +
 +		interrupts-extended = <&intc GIC_SPI 293 IRQ_TYPE_EDGE_RISING>,
@@ -880,13 +1177,21 @@
 +				      <&adsp_smp2p_in 3 IRQ_TYPE_EDGE_RISING>;
 +		interrupt-names = "wdog", "fatal", "ready", "handover", "stop-ack";
 +
-+		clocks = <&rpmcc RPM_SMD_XO_CLK_SRC>;
-+		clock-names = "xo";
++		clocks = <&rpmcc RPM_SMD_XO_CLK_SRC>,
++			 <&gcc GCC_CRYPTO_CLK>,
++			 <&gcc GCC_CRYPTO_AHB_CLK>,
++			 <&gcc GCC_CRYPTO_AXI_CLK>,
++			 <&gcc CRYPTO_CLK_SRC>;
++		clock-names = "xo", "scm_core_clk", "scm_iface_clk",
++			      "scm_bus_clk", "scm_core_clk_src";
 +
 +		power-domains = <&rpmpd RPMPD_VDDCX>;
 +		power-domain-names = "cx";
 +
 +		memory-region = <&lpass_mem>;
++
++		interconnects = <&snoc MAS_LPASS_PROC &bimc SLV_EBI>;
++		interconnect-names = "pas";
 +
 +		qcom,smem-states = <&adsp_smp2p_out 0>;
 +		qcom,smem-state-names = "stop";
@@ -916,12 +1221,168 @@
 +				q6afe: service@4 {
 +					compatible = "qcom,q6afe";
 +					reg = <APR_SVC_AFE>;
++
++					q6afedai: dais {
++						compatible = "qcom,q6afe-dais";
++						#address-cells = <1>;
++						#size-cells = <0>;
++						#sound-dai-cells = <1>;
++
++						dai@16 {
++							reg = <PRIMARY_MI2S_RX>;
++							qcom,sd-lines = <1>;
++						};
++
++						dai@127 {
++							reg = <QUINARY_MI2S_RX>;
++							qcom,sd-lines = <1>;
++						};
++					};
++				};
++
++				q6asm: service@7 {
++					compatible = "qcom,q6asm";
++					reg = <APR_SVC_ASM>;
++
++					q6asmdai: dais {
++						compatible = "qcom,q6asm-dais";
++						#address-cells = <1>;
++						#size-cells = <0>;
++						#sound-dai-cells = <1>;
++
++						dai@0 {
++							reg = <MSM_FRONTEND_DAI_MULTIMEDIA1>;
++						};
++						dai@1 {
++							reg = <MSM_FRONTEND_DAI_MULTIMEDIA2>;
++						};
++						dai@2 {
++							reg = <MSM_FRONTEND_DAI_MULTIMEDIA3>;
++						};
++						dai@3 {
++							reg = <MSM_FRONTEND_DAI_MULTIMEDIA4>;
++						};
++					};
++				};
++
++				q6adm: service@8 {
++					compatible = "qcom,q6adm";
++					reg = <APR_SVC_ADM>;
++
++					q6routing: routing {
++						compatible = "qcom,q6adm-routing";
++						#sound-dai-cells = <0>;
++					};
 +				};
 +			};
 +		};
 +	};
 +};
---- a/drivers/input/touchscreen/cyttsp_button.c
++
++&soc {
++	bimc: interconnect@400000 {
++		compatible = "qcom,msm8976-bimc";
++		reg = <0x400000 0x62000>;
++		#interconnect-cells = <1>;
++	};
++
++	pcnoc: interconnect@500000 {
++		compatible = "qcom,msm8976-pcnoc";
++		reg = <0x500000 0x14000>;
++		#interconnect-cells = <1>;
++	};
++
++	snoc: interconnect@580000 {
++		compatible = "qcom,msm8976-snoc";
++		reg = <0x580000 0x1a000>;
++		#interconnect-cells = <1>;
++	};
++
++};
++
++&blsp2_i2c4 {
++	status = "okay";
++
++	ak4376: codec@10 {
++		compatible = "asahi-kasei,ak4376";
++		reg = <0x10>;
++		avdd-supply = <&hifi_1v8>;
++		tvdd-supply = <&hifi_1v8>;
++		pdn-gpios = <&tlmm 133 GPIO_ACTIVE_HIGH>;
++		#sound-dai-cells = <0>;
++	};
++};
++
++&tlmm {
++	pri_mi2s_default: pri-mi2s-default-state {
++		pins = "gpio122", "gpio123", "gpio124", "gpio125", "gpio127";
++		function = "pri_mi2s";
++		drive-strength = <8>;
++		bias-disable;
++	};
++
++	pri_mi2s_mclk_default: pri-mi2s-mclk-default-state {
++		pins = "gpio126";
++		function = "pri_mi2s_mclk_a";
++		drive-strength = <8>;
++		bias-disable;
++	};
++};
++
++/ {
++	hifi_1v8: regulator-hifi-1v8 {
++		compatible = "regulator-fixed";
++		regulator-name = "hifi_1v8";
++		regulator-min-microvolt = <1800000>;
++		regulator-max-microvolt = <1800000>;
++		gpio = <&tlmm 62 GPIO_ACTIVE_HIGH>;
++		startup-delay-us = <1000>;
++		enable-active-high;
++	};
++
++	sound {
++		compatible = "qcom,sdm845-sndcard";
++		model = "vivo-x7";
++		pinctrl-0 = <&pri_mi2s_default &pri_mi2s_mclk_default>;
++		pinctrl-names = "default";
++
++		audio-routing =
++			"Headphone Jack", "HPL",
++			"Headphone Jack", "HPR";
++
++		mm1-dai-link {
++			link-name = "MultiMedia1";
++			cpu {
++				sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA1>;
++			};
++		};
++
++		mm2-dai-link {
++			link-name = "MultiMedia2";
++			cpu {
++				sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA2>;
++			};
++		};
++
++		primary-rx-dai-link {
++			link-name = "Primary MI2S Playback";
++
++			cpu {
++				sound-dai = <&q6afedai QUINARY_MI2S_RX>;
++			};
++
++			platform {
++				sound-dai = <&q6routing>;
++			};
++
++			codec {
++				sound-dai = <&ak4376>;
++			};
++		};
++	};
++};
++
+--- /dev/null
 +++ b/drivers/input/touchscreen/cyttsp_button.c
 @@ -0,0 +1,271 @@
 +// SPDX-License-Identifier: GPL-2.0
@@ -1195,9 +1656,9 @@
 +
 +MODULE_DESCRIPTION("Cypress capacitive button driver for Vivo PD1619");
 +MODULE_LICENSE("GPL v2");
---- a/drivers/gpu/drm/panel/msm8956-generated/panel-vivo-d8064t.c
+--- /dev/null
 +++ b/drivers/gpu/drm/panel/msm8956-generated/panel-vivo-d8064t.c
-@@ -0,0 +1,299 @@
+@@ -0,0 +1,297 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +// Copyright (c) 2026 Vivo X7 mainline port
 +// Generated with linux-mdss-dsi-panel-driver-generator from vendor device tree:
@@ -1252,8 +1713,6 @@
 +
 +	mipi_dsi_dcs_exit_sleep_mode_multi(&dsi_ctx);
 +	mipi_dsi_msleep(&dsi_ctx, 32);
-+	/* 180 degree rotation: MX | MY */
-+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, MIPI_DCS_SET_ADDRESS_MODE, 0xc0);
 +	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xfc, 0x5a, 0x5a);
 +	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xb0, 0x01);
 +	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xd2, 0x20);
